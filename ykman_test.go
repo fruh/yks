@@ -27,3 +27,13 @@ func TestHidHint(t *testing.T) {
 		t.Fatalf("nil stays nil: %v", err)
 	}
 }
+
+func TestHidHintAfterSuccess(t *testing.T) {
+	ykmanWorked = true
+	defer func() { ykmanWorked = false }()
+	base := errors.New("fail")
+	err := hidHint(base, "WARNING: Failed opening device", "darwin")
+	if strings.Contains(err.Error(), "Input Monitoring") || !strings.Contains(err.Error(), "replug") {
+		t.Fatalf("after a success, blame a busy key, not the permission: %v", err)
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // exitStderrAll returns everything a failed command wrote to stderr.
@@ -129,16 +130,29 @@ func challengeResponse(slot int, chal []byte, dev string) ([]byte, error) {
 	if viaArg {
 		args = append(args, hexChal)
 	}
-	cmd := ykmanOn(dev, args...)
-	if !viaArg {
-		cmd.Stdin = strings.NewReader(hexChal + "\n")
-	}
-	// Show ykman's "Touch your YubiKey..." but not its challenge prompt;
-	// keep a copy to explain a failure.
+	var out []byte
 	var errOut bytes.Buffer
-	cmd.Stderr = io.MultiWriter(promptFilter{os.Stderr}, &errOut)
-	out, err := cmd.Output()
-	if err != nil {
+	var err error
+	for attempt := 1; ; attempt++ {
+		cmd := ykmanOn(dev, args...)
+		if !viaArg {
+			cmd.Stdin = strings.NewReader(hexChal + "\n")
+		}
+		// Show ykman's "Touch your YubiKey..." but not its challenge prompt;
+		// keep a copy to explain a failure.
+		errOut.Reset()
+		cmd.Stderr = io.MultiWriter(promptFilter{os.Stderr}, &errOut)
+		out, err = cmd.Output()
+		if err == nil {
+			ykmanWorked = true
+			break
+		}
+		// Right after a previous ykman exited the key's HID interface can
+		// still be busy; that passes within a moment. Retry only that.
+		if attempt < hidRetries && isHIDOpenFailure(errOut.String()) {
+			time.Sleep(400 * time.Millisecond)
+			continue
+		}
 		err = fmt.Errorf("ykman otp calculate failed (slot %d configured for challenge-response?): %w", slot, err)
 		return nil, hidHint(err, errOut.String(), runtime.GOOS)
 	}
@@ -170,14 +184,27 @@ const hintInputMonitoring = "On macOS the YubiKey's keyboard (HID) interface, th
 	"After granting it, quit and reopen the terminal app; a new window is not enough. " +
 	"If no prompt ever appeared, 'tccutil reset ListenEvent' brings it back."
 
+// ykmanWorked records that ykman opened the key at least once in this
+// process, which rules out a missing Input Monitoring permission.
+var ykmanWorked bool
+
+const hidRetries = 3
+
+func isHIDOpenFailure(output string) bool {
+	return strings.Contains(output, "Failed opening device") || strings.Contains(output, "Failed to connect to the device")
+}
+
 // hidHint adds the macOS explanation when ykman's output shows it could
 // not open the YubiKey's HID interface. goos is a parameter for testing.
 func hidHint(err error, output, goos string) error {
 	if err == nil || goos != "darwin" {
 		return err
 	}
-	if !strings.Contains(output, "Failed opening device") && !strings.Contains(output, "Failed to connect to the device") {
+	if !isHIDOpenFailure(output) {
 		return err
+	}
+	if ykmanWorked {
+		return fmt.Errorf("%w\n  ykman opened the YubiKey earlier in this run, so the permission is fine; the key looks busy. Unplug and replug it, then try again.", err)
 	}
 	return fmt.Errorf("%w\n  ykman could not open the YubiKey's keyboard interface. %s", err, hintInputMonitoring)
 }
